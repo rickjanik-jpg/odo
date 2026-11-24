@@ -109,26 +109,38 @@
   }
 
   /** SVG path for a route, scaled to fit a w x h box. */
-  function routeD(path, w, h, pad) {
-    if (!path || path.length === 0) return '';
-    const lat0 = path.reduce((a, p) => a + p[0], 0) / path.length;
+  /** Maps [lat, lng] points into a w×h box, sized so the whole `ref` path fits. */
+  function projector(ref, w, h, pad) {
+    const lat0 = ref.reduce((a, p) => a + p[0], 0) / ref.length;
     const k = Math.cos((lat0 * Math.PI) / 180);
-    const pts = path.map((p) => [p[1] * k, -p[0]]);
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (const [x, y] of pts) {
+    for (const p of ref) {
+      const x = p[1] * k, y = -p[0];
       if (x < minX) minX = x; if (x > maxX) maxX = x;
       if (y < minY) minY = y; if (y > maxY) maxY = y;
     }
     const spanX = Math.max(maxX - minX, 1e-6), spanY = Math.max(maxY - minY, 1e-6);
     const scale = Math.min((w - 2 * pad) / spanX, (h - 2 * pad) / spanY);
     const offX = (w - spanX * scale) / 2, offY = (h - spanY * scale) / 2;
-    if (pts.length === 1) {
+    return (p) => [(p[1] * k - minX) * scale + offX, (-p[0] - minY) * scale + offY];
+  }
+
+  function routeD(path, w, h, pad, ref) {
+    if (!path || path.length === 0) return '';
+    if (path.length === 1 && !ref) {
       const cx = w / 2, cy = h / 2;
       return `M${cx - 1} ${cy}L${cx + 1} ${cy}`;
     }
-    return pts.map(([x, y], i) =>
-      (i ? 'L' : 'M') + ((x - minX) * scale + offX).toFixed(1) + ' ' + ((y - minY) * scale + offY).toFixed(1)
-    ).join('');
+    const at = projector(ref || path, w, h, pad);
+    return path.map((p, i) => { const [x, y] = at(p); return (i ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1); }).join('');
+  }
+
+  /** Miles between two [lat, lng] points. */
+  function hav(a, b) {
+    const r = Math.PI / 180;
+    const s = Math.sin((b[0] - a[0]) * r / 2) ** 2 +
+      Math.cos(a[0] * r) * Math.cos(b[0] * r) * Math.sin((b[1] - a[1]) * r / 2) ** 2;
+    return 3958.8 * 2 * Math.asin(Math.min(1, Math.sqrt(s)));
   }
 
   function workLabel() {
@@ -872,6 +884,7 @@
       <li>Don’t swipe Odo away in the app switcher. ${ios ? 'iPhone may not wake it for your next drive if you do.' : 'Android may stop it until you open it again.'}</li>
       ${ios ? '<li>Low Power Mode can delay detection. Odo still starts the trip from where you parked.</li>' : '<li>Set battery use for Odo to <strong>Unrestricted</strong> so your phone doesn’t shut it down mid-shift.</li>'}
       <li>Forgot to label a trip? It waits on the Trips screen under “Need a label.”</li>
+      <li>Drove home after your last stop? Open the trip and tap <b>Split this trip in two</b>, slide the dot to your last stop, and mark the drive home Personal.</li>
       <li>Flying? Odo ignores flights, including the plane taxiing before takeoff and after landing.</li></ul>`);
 
     html += sec('Expenses', `<ul>
@@ -1111,6 +1124,7 @@
   function openTrip(id) {
     state.openTripId = id;
     state.otherPurpose = false;
+    state.split = null;
     $('sheetBack').hidden = false;
     $('sheet').hidden = false;
     renderSheet(true);
@@ -1119,6 +1133,7 @@
   function closeSheet() {
     state.openTripId = null;
     state.expDraft = null;
+    state.split = null;
     if (leafletMap) { leafletMap.remove(); leafletMap = null; }
     $('sheetBack').hidden = true;
     $('sheet').hidden = true;
@@ -1127,6 +1142,7 @@
   function renderSheet(drawMap) {
     const t = state.trips.find((x) => x.id === state.openTripId);
     if (!t) { closeSheet(); return; }
+    if (state.split) { renderSplit(t); return; }
     const type = t.type || 'pending';
     const gigs = state.prefs.gigs;
     const purpose = t.purpose || '';
@@ -1155,6 +1171,7 @@
       ${purposeField}
       <div class="field"><label for="milesInput">Miles</label>
         <input type="number" id="milesInput" step="0.1" min="0" inputmode="decimal" value="${t.miles}" /></div>
+      ${canSplit(t) ? '<button class="link-btn" data-act="split" type="button">Split this trip in two</button>' : ''}
       <div class="sheet-actions">
         <button class="btn danger" data-act="delete" type="button">Delete</button>
         <button class="btn primary" data-act="close" type="button">Done</button>
@@ -1166,6 +1183,145 @@
       sheet.innerHTML = `<div class="grip"></div>${mapHtml}<div id="sheetBody">${body}</div>`;
       if (hasPath) drawRoute(t);
     }
+  }
+
+  // ---------- split a trip in two ----------
+
+  function canSplit(t) {
+    return !t.added && Array.isArray(t.path) && t.path.length >= 3 && t.end > t.start;
+  }
+
+  /** Running distance along the path, point by point. */
+  function cumMiles(path) {
+    const c = [0];
+    for (let i = 1; i < path.length; i++) c.push(c[i - 1] + hav(path[i - 1], path[i]));
+    return c;
+  }
+
+  /** Best guess for where work ended: the start of the final stretch spent heading toward the end point. */
+  function guessSplit(path) {
+    const end = path[path.length - 1];
+    let best = path.length - 2, far = 0;
+    for (let j = path.length - 2; j >= 1; j--) {
+      const d = hav(path[j], end);
+      if (d > far) { far = d; best = j; }
+      else if (d < far - 0.3) break; // earlier you were closer to the end: you weren't heading there yet
+    }
+    return Math.min(Math.max(best, 1), path.length - 2);
+  }
+
+  /** The two trips a split at point i makes. Miles keep the trip's total; times are shared out by distance. */
+  function splitParts(t, i) {
+    const path = t.path;
+    const cum = cumMiles(path);
+    const total = cum[cum.length - 1] || 1;
+    const frac = cum[i] / total;
+    const milesA = Math.round(t.miles * frac * 100) / 100;
+    const milesB = Math.round((t.miles - milesA) * 100) / 100;
+    const at = Math.round(t.start + (t.end - t.start) * frac);
+    const a = Object.assign({}, t, { id: t.id + '.1', end: at, miles: milesA, path: path.slice(0, i + 1) });
+    const b = Object.assign({}, t, { id: t.id + '.2', start: at, miles: milesB, path: path.slice(i) });
+    const bType = state.split.bType;
+    b.type = bType;
+    b.purpose = bType === 'work' ? (t.type === 'work' && t.purpose ? t.purpose : workLabel()) : '';
+    return [a, b];
+  }
+
+  function splitSvg(t, i) {
+    const W = 320, H = 220, P = 24;
+    const path = t.path;
+    const [x, y] = projector(path, W, H, P)(path[i]);
+    return `<svg class="outline split-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+      <path class="b" d="${routeD(path.slice(i), W, H, P, path)}"/>
+      <path d="${routeD(path.slice(0, i + 1), W, H, P, path)}"/>
+      <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="7"/></svg>`;
+  }
+
+  function renderSplit(t) {
+    if (leafletMap) { leafletMap.remove(); leafletMap = null; }
+    const i = state.split.i;
+    const bType = state.split.bType;
+    $('sheet').innerHTML = `<div class="grip"></div><div class="map" id="map">${splitSvg(t, i)}</div>
+      <div id="sheetBody">
+        <h3>Split this trip</h3>
+        <div class="sub">Slide the dot to where the first part ended, like your last stop.</div>
+        <div class="split-slide">
+          <button class="btn" data-act="split-nudge" data-d="-1" type="button" aria-label="Move back">‹</button>
+          <input type="range" id="splitRange" min="1" max="${t.path.length - 2}" step="1" value="${i}" aria-label="Where to split" />
+          <button class="btn" data-act="split-nudge" data-d="1" type="button" aria-label="Move forward">›</button>
+        </div>
+        <div class="split-parts" id="splitParts"></div>
+        <div class="field"><label>The second part was</label>
+          <div class="seg" style="margin-top:0">
+            <button class="${bType === 'work' ? 'on work' : ''}" data-act="split-type" data-v="work" type="button">Work</button>
+            <button class="${bType === 'personal' ? 'on' : ''}" data-act="split-type" data-v="personal" type="button">Personal</button>
+          </div></div>
+        <p class="note" style="margin:12px 0 0">Miles add up to the original trip. The split time is estimated from distance.</p>
+        <div class="sheet-actions">
+          <button class="btn" data-act="split-cancel" type="button">Cancel</button>
+          <button class="btn primary" data-act="split-go" type="button">Split</button>
+        </div>
+      </div>`;
+    updateSplit(t, false);
+  }
+
+  /** Refreshes the preview while the slider moves, without rebuilding the sheet. */
+  function updateSplit(t, redrawMap) {
+    const i = state.split.i;
+    const [a, b] = splitParts(t, i);
+    const label = (x) => x.type === 'work' ? esc(x.purpose || 'Work') : x.type === 'personal' ? 'Personal' : 'Needs a label';
+    const row = (x, cls, name) => `<div class="split-part"><span class="split-dot ${cls}"></span>
+      <div><strong>${name}: ${mi(x.miles)} mi</strong><p>${esc(timeFmt.format(x.start))} – ${esc(timeFmt.format(x.end))} · ${label(x)}</p></div></div>`;
+    const box = $('splitParts');
+    if (box) box.innerHTML = row(a, 'a', 'First part') + row(b, 'b', 'Second part');
+    if (redrawMap && $('map')) $('map').innerHTML = splitSvg(t, i);
+  }
+
+  let splitSnapTimer = 0;
+  /** On iPhone, after the dot stops moving, show the first part on Apple Maps so towns are named. */
+  function snapSplit(t) {
+    if (PLATFORM !== 'ios') return;
+    clearTimeout(splitSnapTimer);
+    const i = state.split.i;
+    splitSnapTimer = setTimeout(() => {
+      const el = $('map');
+      if (!el || !state.split || state.split.i !== i) return;
+      const dark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      Tracker.mapSnapshot({ path: JSON.stringify(t.path.slice(0, i + 1)), width: Math.round(el.clientWidth || 340), height: Math.round(el.clientHeight || 220), dark })
+        .then((r) => {
+          if (r && r.image && state.split && state.split.i === i && $('map') === el) {
+            el.innerHTML = `<img class="map-img" src="${r.image}" alt="Map of the first part" /><span class="map-tag">First part ends at the dot</span>`;
+          }
+        })
+        .catch(() => { /* keep the outline */ });
+    }, 600);
+  }
+
+  function moveSplit(i) {
+    const t = state.trips.find((x) => x.id === state.openTripId);
+    if (!t || !state.split) return;
+    state.split.i = Math.min(Math.max(i, 1), t.path.length - 2);
+    const r = $('splitRange');
+    if (r) r.value = state.split.i;
+    updateSplit(t, true);
+    snapSplit(t);
+  }
+
+  async function runSplit() {
+    const t = state.trips.find((x) => x.id === state.openTripId);
+    if (!t || !state.split) return;
+    const parts = splitParts(t, state.split.i);
+    try {
+      // Save both halves first, then remove the original, so nothing is lost if a step fails.
+      await Tracker.addTrips({ json: JSON.stringify(parts) });
+      await Tracker.deleteTrip({ id: t.id });
+    } catch (e) {
+      toast('Could not split that trip');
+      return;
+    }
+    closeSheet();
+    toast('Split into 2 trips');
+    await loadTrips();
   }
 
   const snapCache = new Map(); // trip id + theme -> Apple Maps picture
@@ -1244,6 +1400,23 @@
       render();
       try { await Tracker.deleteTrip({ id: tid }); } catch (e) { toast('Could not delete'); }
     }
+    else if (act === 'split') {
+      const t = state.trips.find((x) => x.id === state.openTripId);
+      if (!t || !canSplit(t)) return;
+      state.split = { i: guessSplit(t.path), bType: t.type === 'work' ? 'personal' : 'work' };
+      renderSheet(true);
+      snapSplit(t);
+    }
+    else if (act === 'split-nudge') { if (state.split) moveSplit(state.split.i + Number(el.dataset.d)); }
+    else if (act === 'split-type') {
+      const t = state.trips.find((x) => x.id === state.openTripId);
+      if (!t || !state.split) return;
+      state.split.bType = el.dataset.v;
+      el.parentNode.querySelectorAll('button').forEach((b) => { b.className = b === el ? (b.dataset.v === 'work' ? 'on work' : 'on') : ''; });
+      updateSplit(t, false);
+    }
+    else if (act === 'split-cancel') { state.split = null; renderSheet(true); }
+    else if (act === 'split-go') runSplit();
     else if (act === 'close') closeSheet();
     else if (act === 'perm') {
       const k = el.dataset.k;
@@ -1323,6 +1496,10 @@
       openTrip(ev.target.dataset.id);
     }
     if (ev.key === 'Escape' && !$('sheet').hidden) closeSheet();
+  });
+
+  document.addEventListener('input', (ev) => {
+    if (ev.target.id === 'splitRange') moveSplit(Number(ev.target.value));
   });
 
   document.addEventListener('change', (ev) => {

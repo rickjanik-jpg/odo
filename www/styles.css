@@ -209,6 +209,20 @@ input[type=text], input[type=number], select {
 .map { height: 220px; border-radius: 14px; overflow: hidden; background: var(--bg); }
 .map svg.outline { width: 100%; height: 100%; }
 .map svg.outline path { fill: none; stroke: var(--accent); stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+.map { position: relative; }
+.map svg.split-svg path.b { stroke: var(--muted); opacity: 0.55; stroke-dasharray: 2 6; }
+.map svg.split-svg circle { fill: var(--card); stroke: var(--accent); stroke-width: 4; }
+.map-tag { position: absolute; left: 10px; bottom: 10px; background: rgba(0,0,0,.6); color: #fff; font-size: 12px; font-weight: 600; padding: 4px 8px; border-radius: 8px; }
+.split-slide { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
+.split-slide input[type=range] { flex: 1; min-width: 0; accent-color: var(--accent); height: 32px; }
+.split-slide .btn { width: 44px; height: 44px; padding: 0; font-size: 22px; line-height: 1; flex: none; }
+.split-parts { margin-top: 10px; display: grid; gap: 8px; }
+.split-part { display: flex; gap: 10px; align-items: flex-start; background: var(--bg); border-radius: 12px; padding: 10px 12px; }
+.split-part p { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
+.split-dot { width: 12px; height: 12px; border-radius: 50%; margin-top: 4px; flex: none; }
+.split-dot.a { background: var(--accent); }
+.split-dot.b { border: 2px dashed var(--muted); }
+.sheet .link-btn[data-act=split] { margin-top: 12px; }
 .sheet h3 { margin: 14px 0 2px; font-size: 22px; }
 .sheet .sub { color: var(--muted); font-size: 14px; }
 .seg { display: flex; background: var(--bg); border-radius: 12px; padding: 4px; margin-top: 14px; }
